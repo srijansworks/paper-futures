@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Paper futures agent: blind replay</title>
+<style>
+:root{--bg:#111110;--card:#191919;--line:#2e2e2c;--ink:#f2f2ef;--dim:#a3a39e;--up:#3987e5;--down:#e66767}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,sans-serif;padding:20px;max-width:1280px;margin:auto}
+h1{font-size:22px;margin:0}h2{font-size:15px;margin:0 0 8px}
+.dim{color:var(--dim)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:14px;margin-top:14px}
+button,select{background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:6px 12px;font:inherit;cursor:pointer}
+button:hover{border-color:var(--dim)}button.on{background:var(--ink);color:var(--bg)}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--up);outline-offset:2px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:14px}
+@media(max-width:900px){.grid{grid-template-columns:1fr}}
+canvas{width:100%;display:block}
+#log{height:420px;overflow:auto;font:12px/1.5 ui-monospace,Menlo,monospace}
+#log div{padding:5px 0;border-bottom:1px solid var(--line);white-space:pre-wrap}
+.tiles{display:flex;gap:24px;flex-wrap:wrap;margin-bottom:10px}.tiles b{display:block;font-size:24px}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line)}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+tr[data-i]{cursor:pointer}tr[data-i]:hover{background:#222}
+input[type=range]{flex:1;min-width:160px;accent-color:var(--up)}
+.scan{max-height:150px;overflow:auto;font:12px/1.6 ui-monospace,Menlo,monospace;margin-top:6px}
+.scan div{opacity:0;animation:in .2s forwards;color:var(--dim)}.scan div.kept{color:var(--ink);font-weight:700}
+@keyframes in{to{opacity:1}}@media(prefers-reduced-motion:reduce){.scan div{animation:none;opacity:1}}
+#story{font-size:17px;line-height:1.55;border-left:4px solid var(--ink);padding:8px 14px;margin:10px 0;min-height:86px;white-space:pre-wrap}
+#tip{position:fixed;pointer-events:none;background:#000;border:1px solid var(--line);border-radius:6px;padding:6px 8px;font-size:12px;display:none;white-space:pre}
+</style>
+</head>
+<body>
+<h1>Paper futures agent: blind replay</h1>
+<div class="dim">Simulated trades only. No real money, no broker. No rule here has passed our long test. Times are New York.</div>
+
+<div class="card">
+  <div class="row"><label for="day">Day</label> <select id="day"></select> <button id="random">Random day</button></div>
+  <div id="source" class="dim"></div>
+</div>
+
+<div class="grid">
+  <div class="card"><h2>1. Calendar check (Forex Factory weekly feed)</h2><div id="cal"></div></div>
+  <div class="card"><h2>2. Decision before the open</h2><div id="plan"></div></div>
+</div>
+
+<div class="card">
+  <h2>3. Chart replay</h2>
+  <div class="row">
+    <button id="play">Play</button><button id="step">Next candle</button><button id="reset">Restart</button>
+    <select id="speed" aria-label="Speed"><option value="400">Slow</option><option value="220" selected>Normal</option><option value="40">Fast</option></select>
+    <input id="scrub" type="range" min="0" aria-label="Candles shown">
+    <span id="clock" class="dim"></span>
+  </div>
+  <div class="dim">Blue candle (hollow) up, red candle (filled) down. ▲ buy, ▼ short sell, ✕ exit. Dashed: stop and target. Dotted: noise band. Shaded: news block.</div>
+  <div id="story" aria-live="polite"></div>
+  <div class="grid">
+    <canvas id="chart" height="440" aria-label="Candle chart with entries and exits. The event log lists the same trades as text."></canvas>
+    <div id="log"></div>
+  </div>
+  <div id="result"></div>
+</div>
+
+<div class="card">
+  <h2>Every demo day, winners and losers</h2>
+  <div class="dim">Click a row to replay it. Results stay hidden until you reveal them.</div>
+  <button id="reveal">Reveal results</button>
+  <table id="days"></table>
+</div>
+
+<div class="card">
+  <h2>The whole record, not just these days: noise_area, 2021 to Nov 2026</h2>
+  <div class="tiles" id="tiles"></div>
+  <canvas id="equity" height="200" aria-label="Cumulative R over time"></canvas>
+  <div class="dim" id="eqnote"></div>
+</div>
+
+<div class="card"><h2>What keeps this honest, and what does not</h2><ul id="honest"></ul></div>
+<div id="tip"></div>
+
+<script>
+const D = /*DATA*/null;
+const $ = id => document.getElementById(id);
+const money = v => (v < 0 ? "-$" : "+$") + Math.abs(v).toFixed(2);
+const NAMES = {orb15_1r: "15-minute range breakout", noise_area: "noise-band breakout"};
+let day, k = 0, timer = null, hover = null, shown = false;
+
+function el(tag, text, cls) { const e = document.createElement(tag); e.textContent = text; if (cls) e.className = cls; return e; }
+
+function ctx2d(c) {
+  const w = c.clientWidth, h = +c.dataset.h || (c.dataset.h = c.height, +c.dataset.h), r = devicePixelRatio || 1;
+  c.width = w * r; c.height = h * r; c.style.height = h + "px";
+  const g = c.getContext("2d"); g.scale(r, r); g.font = "11px system-ui"; return [g, w, h];
+}
+
+function load(i) {
+  stop(); day = D.days[i]; k = 0; $("day").value = i;
+  $("scrub").max = day.bars.length;
+  $("source").textContent = `Prices: ${day.source}. Rules: ${day.rules.map(r => NAMES[r]).join(" and ") || "none today"}.`;
+  calendar(); $("plan").textContent = day.note;
+  draw();
+}
+
+function calendar() {
+  const cal = $("cal"); cal.textContent = "";
+  if (!day.calendar) cal.append(el("div", "No calendar for past weeks: the free feed only covers the current week. This day runs without a news filter.", "dim"));
+  else {
+    cal.append(el("div", `Program reads nfs.faireconomy.media/ff_calendar_thisweek.json. Copy shown was downloaded ${day.calendar.fetched}.`, "dim"));
+    cal.append(el("div", `${day.calendar.total} events this week. Kept: USD, high impact, ${day.date}: ${day.calendar.rows.length}`));
+    day.calendar.rows.forEach(r => cal.append(el("div", `${r[0]}  ${r[1]}  (no trading ${r[2]} to ${r[3]})`)));
+    const list = el("div", "", "scan"); cal.append(list);
+    day.calendar.scan.forEach((r, i) => {
+      const row = el("div", `${r[4] ? "KEEP" : "skip"}  ${r[0]}  ${r[1]}  ${r[2].padEnd(6)}  ${r[3]}`, r[4] ? "kept" : "");
+      row.style.animationDelay = i * 60 + "ms"; list.append(row);
+    });
+  }
+}
+
+function nowEvents() { return day.steps.filter(s => s.k <= k); }
+
+function draw() {
+  const [g, W, H] = ctx2d($("chart")), bars = day.bars, n = bars.length, left = 8, right = 62, top = 14, bottom = 22;
+  const seen = bars.slice(0, k), ev = nowEvents();
+  const vals = (k ? seen : bars.slice(0, 1)).flatMap(b => [b[2], b[3]]);
+  ev.forEach(s => { vals.push(s.price); if (s.stop) vals.push(s.stop); if (s.target) vals.push(s.target); });
+  let lo = Math.min(...vals), hi = Math.max(...vals); const pad = Math.max((hi - lo) * .12, 20); lo -= pad; hi += pad;
+  const step = (W - left - right) / n, x = i => left + step * (i + .5), y = p => top + (hi - p) / (hi - lo) * (H - top - bottom);
+  const idx = t => bars.findIndex(b => b[0] >= t);
+  const line = (x1, y1, x2, y2, color, dash = [], width = 1) => { g.strokeStyle = color; g.setLineDash(dash); g.lineWidth = width; g.beginPath(); g.moveTo(x1, y1); g.lineTo(x2, y2); g.stroke(); g.setLineDash([]); };
+  g.clearRect(0, 0, W, H);
+
+  for (let j = 0; j <= 4; j++) { const p = lo + (hi - lo) * j / 4; line(left, y(p), W - right, y(p), "#262624"); g.fillStyle = "#a3a39e"; g.fillText(p.toFixed(0), W - right + 6, y(p) + 4); }
+  bars.forEach((b, i) => { if (b[0].endsWith(":00") || i === 0) { g.fillStyle = "#a3a39e"; g.fillText(b[0], Math.max(x(i) - 14, 0), H - 6); } });
+
+  (day.calendar ? day.calendar.rows : []).forEach(r => {
+    if (r[3] <= bars[0][0] || r[2] > bars[n - 1][0]) return;
+    const a = Math.max(idx(r[2]), 0), b = idx(r[3]) < 0 ? n : idx(r[3]);
+    g.fillStyle = "rgba(255,255,255,.07)"; g.fillRect(left + step * a, top, step * (b - a), H - top - bottom);
+    g.fillStyle = "#a3a39e"; g.fillText("news", left + step * a + 3, top + 10);
+  });
+
+  if (day.orb && k >= 3) day.orb.forEach((p, j) => { line(x(2), y(p), W - right, y(p), "#8a8a85"); g.fillStyle = "#000"; g.fillRect(W - right - 66, y(p) + (j ? 2 : -14), 66, 13); g.fillStyle = "#a3a39e"; g.fillText(j ? "range low" : "range high", W - right - 62, y(p) + (j ? 12 : -4)); });
+  if (day.band) [0, 1].forEach(side => {
+    g.save(); g.beginPath(); g.rect(left, top, W - left - right, H - top - bottom); g.clip();     // off-scale parts are cut
+    g.strokeStyle = "#8a8a85"; g.setLineDash([2, 3]); g.beginPath(); let on = false;
+    day.band.slice(0, k).forEach((v, i) => { if (!v) return; on ? g.lineTo(x(i), y(v[side])) : g.moveTo(x(i), y(v[side])); on = true; });
+    g.stroke(); g.setLineDash([]); g.restore();
+  });
+
+  seen.forEach((b, i) => {
+    const [, o, h, l, c] = b, up = c >= o, color = up ? "#3987e5" : "#e66767", w = Math.max(step - 2, 1);
+    line(x(i), y(h), x(i), y(l), color);
+    const yy = y(Math.max(o, c)), hh = Math.max(Math.abs(y(o) - y(c)), 1);
+    g.fillStyle = up ? "#191919" : color; g.fillRect(x(i) - w / 2, yy, w, hh);
+    g.strokeStyle = color; g.lineWidth = 1; g.strokeRect(x(i) - w / 2, yy, w, hh);
+  });
+
+  const label = (text, cx, cy) => { const w = g.measureText(text).width + 8; cx = Math.min(Math.max(cx - w / 2, left), W - right - w); g.fillStyle = "#000"; g.fillRect(cx, cy - 11, w, 15); g.fillStyle = "#f2f2ef"; g.fillText(text, cx + 4, cy); };
+  ev.filter(s => s.type === "entry").forEach(s => {
+    const i = idx(s.time), out = ev.find(o => o.type === "exit" && o.from === s.time && o.rule === s.rule);
+    const end = out ? idx(out.time) : k - 1;
+    line(x(i), y(s.stop), x(Math.max(end, i)), y(s.stop), "#e66767", [5, 4]);
+    if (s.target) line(x(i), y(s.target), x(Math.max(end, i)), y(s.target), "#3987e5", [5, 4]);
+    if (out) line(x(i), y(s.price), x(end), y(out.price), "#f2f2ef", [], 2);
+    const cx = x(i), cy = y(s.price), d = s.dir;
+    g.fillStyle = "#f2f2ef"; g.strokeStyle = "#000"; g.lineWidth = 2; g.beginPath();
+    g.moveTo(cx, cy); g.lineTo(cx - 8, cy + 14 * d); g.lineTo(cx + 8, cy + 14 * d); g.closePath(); g.stroke(); g.fill();
+    label(`${d > 0 ? "BUY" : "SHORT"} ${s.price} at ${s.time}`, cx, cy + (d > 0 ? 30 : -22));
+  });
+  ev.filter(s => s.type === "exit").forEach(s => {
+    const cx = x(idx(s.time)), cy = y(s.price);
+    line(cx - 7, cy - 7, cx + 7, cy + 7, "#000", [], 6); line(cx - 7, cy + 7, cx + 7, cy - 7, "#000", [], 6);
+    line(cx - 6, cy - 6, cx + 6, cy + 6, "#f2f2ef", [], 3); line(cx - 6, cy + 6, cx + 6, cy - 6, "#f2f2ef", [], 3);
+    label(`EXIT ${s.price} ${money(s.pnl)} ${s.pnl > 0 ? "win" : "LOSS"}`, cx, cy + (s.pnl > 0 ? -14 : 22));
+  });
+
+  if (hover !== null && hover < k) line(x(hover), top, x(hover), H - bottom, "#a3a39e", [2, 2]);
+  $("chart").onmousemove = e => {
+    const i = Math.floor((e.offsetX - left) / step); hover = i >= 0 && i < k ? i : null; draw();
+    const t = $("tip");
+    if (hover === null) return t.style.display = "none";
+    const b = day.bars[hover];
+    t.textContent = `${b[0]}\nopen  ${b[1]}\nhigh  ${b[2]}\nlow   ${b[3]}\nclose ${b[4]}`;
+    t.style.display = "block"; t.style.left = e.clientX + 14 + "px"; t.style.top = e.clientY + 14 + "px";
+  };
+
+  const log = $("log"); log.textContent = "";
+  log.append(el("div", k ? `Engine has seen ${k} of ${n} candles. Later candles are not in its input.` : "Press Play. The engine starts with no candles from this day.", "dim"));
+  ev.slice().reverse().forEach(s => log.append(el("div", s.type === "entry"
+    ? `(${s.n}) ${s.time}  ${s.dir > 0 ? "BUY" : "SHORT SELL"} ${s.qty} @ ${s.price}\n${NAMES[s.rule]}`
+    : `(${s.n}) ${s.time}  EXIT @ ${s.price} (${s.why})\n${s.pnl > 0 ? "WIN" : "LOSS"} ${money(s.pnl)}`)));
+  const last = ev[ev.length - 1];
+  $("story").textContent = last ? `(${last.n}) ${last.time} New York. ${last.say}`
+    : k === n ? "No rule gave a signal today, so the bot did nothing."
+    : k ? "Watching. No signal yet." : "Press Play. The day appears one candle at a time, and the replay pauses at every decision to explain it.";
+  const dot = (num, cx, cy) => { g.fillStyle = "#f2f2ef"; g.beginPath(); g.arc(cx, cy, 9, 0, 7); g.fill(); g.fillStyle = "#000"; g.fillText(num, cx - 3, cy + 4); };
+  ev.forEach(s => dot(s.n, x(idx(s.time)) - 19, y(s.price)));
+  $("clock").textContent = k ? bars[k - 1][0] : "before the open";
+  $("scrub").value = k;
+  $("result").textContent = k === n
+    ? `4. Day result: ${day.trades ? `${day.trades} trade(s), ${money(day.pnl)}, ${day.r}R` : "no trade: no rule triggered"}.` + (day.live !== undefined ? ` The live paper record for this day shows ${money(day.live)}.` : "")
+    : "";
+}
+$("chart").onmouseleave = () => { hover = null; $("tip").style.display = "none"; draw(); };
+
+function stop() { clearTimeout(timer); timer = null; $("play").textContent = "Play"; }
+function next() { if (k < day.bars.length) { k++; draw(); } else stop(); }
+function run() {                    // holds on each decision long enough to read it
+  next();
+  if (k < day.bars.length) timer = setTimeout(run, day.steps.some(s => s.k === k) ? 7000 : +$("speed").value);
+  else stop();
+}
+$("play").onclick = () => { if (timer) return stop(); if (k >= day.bars.length) k = 0; if (k === 0) { calendar(); draw(); } $("play").textContent = "Pause"; timer = setTimeout(run, +$("speed").value); };
+$("step").onclick = () => { stop(); next(); };
+$("reset").onclick = () => { stop(); k = 0; draw(); };
+$("speed").onchange = () => { if (timer) { stop(); $("play").click(); } };
+$("scrub").oninput = e => { stop(); k = +e.target.value; draw(); };
+$("day").onchange = e => load(+e.target.value);
+$("random").onclick = () => load(Math.floor(Math.random() * D.days.length));
+
+const groups = {week: "This week: real futures and real calendar", sample: `Random past days, seed ${D.seed}`};
+Object.entries(groups).forEach(([kind, name]) => {
+  const g = document.createElement("optgroup"); g.label = name;
+  D.days.forEach((d, i) => { if (d.kind === kind) { const o = el("option", d.date + (d.live !== undefined ? " (traded live on paper)" : "")); o.value = i; g.append(o); } });
+  $("day").append(g);
+});
+
+function table() {
+  const t = $("days"); t.textContent = "";
+  const head = t.insertRow(); ["Day", "Set", "Trades", "Result", "R", "P&L"].forEach((h, i) => head.append(el("th", h, i === 2 || i > 3 ? "n" : "")));
+  D.days.forEach((d, i) => {
+    const r = t.insertRow(); r.dataset.i = i; r.tabIndex = 0;
+    const word = !d.trades ? "no trade" : d.pnl > 0 ? "▲ win" : "▼ loss";
+    [d.date, d.kind === "week" ? "this week" : "random past", shown ? d.trades : "?", shown ? word : "hidden", shown ? d.r : "?", shown ? (d.trades ? money(d.pnl) : "$0.00") : "?"]
+      .forEach((v, j) => r.append(el("td", v, j === 2 || j > 3 ? "n" : "")));
+    r.onclick = () => { load(i); $("chart").scrollIntoView({behavior: "smooth", block: "center"}); };
+    r.onkeydown = e => { if (e.key === "Enter") r.onclick(); };
+  });
+  if (shown) {
+    const s = D.days.filter(d => d.kind === "sample"), traded = s.filter(d => d.trades);
+    const r = t.insertRow(), c = r.insertCell(); c.colSpan = 6;
+    c.textContent = `Random past days: ${traded.filter(d => d.pnl > 0).length} winning, ${traded.filter(d => d.pnl <= 0).length} losing, ${s.length - traded.length} without a trade. Total ${money(s.reduce((a, d) => a + d.pnl, 0))}.`;
+  }
+}
+$("reveal").onclick = () => { shown = !shown; $("reveal").textContent = shown ? "Hide results" : "Reveal results"; table(); };
+
+const S = D.score;
+[["Trades", S.n], ["Win rate", S.win + "%"], ["Average per trade", "+" + S.avg + "R"], ["Total", S.total + "R"], ["Worst drop", S.dd + "R"], ["Average 2012-2020", "+" + S.before_avg + "R"]]
+  .forEach(([a, b]) => { const d = document.createElement("div"); d.append(el("span", a, "dim"), el("b", b)); $("tiles").append(d); });
+$("eqnote").textContent = `R means result divided by money risked. Cumulative R after costs, CFD proxy data, no news filter. Before 2021 the same rule averaged ${S.before_avg}R (t ${S.before_t}), which is too weak to count as proof.`;
+
+function equity(mark) {
+  const [g, W, H] = ctx2d($("equity")), c = S.curve, left = 8, right = 48;
+  const lo = Math.min(0, ...c.map(p => p[1])), hi = Math.max(...c.map(p => p[1]));
+  const x = i => left + i / (c.length - 1) * (W - left - right), y = v => 10 + (hi - v) / (hi - lo) * (H - 34);
+  [lo, 0, hi / 2, hi].forEach(v => { g.fillStyle = "#262624"; g.fillRect(left, y(v), W - left - right, 1); g.fillStyle = "#a3a39e"; g.fillText(Math.round(v) + "R", W - right + 6, y(v) + 4); });
+  let year = "";
+  c.forEach((p, i) => { if (p[0].slice(0, 4) !== year) { year = p[0].slice(0, 4); g.fillStyle = "#a3a39e"; g.fillText(year, x(i), H - 6); } });
+  g.strokeStyle = "#3987e5"; g.lineWidth = 2; g.beginPath(); c.forEach((p, i) => i ? g.lineTo(x(i), y(p[1])) : g.moveTo(x(i), y(p[1]))); g.stroke();
+  if (mark !== undefined) { g.fillStyle = "#a3a39e"; g.fillRect(x(mark), 10, 1, H - 34); g.fillStyle = "#f2f2ef"; g.fillText(`${c[mark][0]}: ${c[mark][1]}R`, Math.min(x(mark) + 6, W - right - 120), 20); }
+}
+$("equity").onmousemove = e => { const i = Math.round((e.offsetX - 8) / ($("equity").clientWidth - 56) * (S.curve.length - 1)); equity(Math.max(0, Math.min(i, S.curve.length - 1))); };
+$("equity").onmouseleave = () => equity();
+
+[`The engine was run ${D.days.reduce((a, d) => a + d.runs, 0).toLocaleString()} times, once per candle, each time on data ending at that candle. The build stops with an error if an earlier trade changes later.`,
+ "Signals use a candle's close; the order fills at the next candle's open, with 1 tick of slippage and $1.50 commission. If one candle touches stop and target, the stop counts.",
+ `Random days are drawn with a fixed seed (${D.seed}) from 2021 onward. None were hand-picked.`,
+ "Not fully blind: noise_area comes from published research, and we kept it partly for being the best performer on long data. Only trades recorded after today are clean evidence.",
+ "This week's rules were frozen on Dec 3 after looking at recent data, so only days with a plan saved before the open count as live.",
+ "Past days use a CFD price proxy, not exchange futures prices, and have no news filter. Live prices are delayed about 10 minutes.",
+ `Built ${D.built}.`].forEach(t => $("honest").append(el("li", t)));
+
+addEventListener("resize", () => { draw(); equity(); });
+// opens on the address's #date, else the busiest day of the past week
+const busiest = D.days.filter(d => d.kind === "week").reduce((a, d) => d.trades > a.trades ? d : a);
+const wanted = D.days.findIndex(d => d.date === location.hash.slice(1));
+table(); load(wanted >= 0 ? wanted : D.days.indexOf(busiest)); equity();
+</script>
+</body>
+</html>

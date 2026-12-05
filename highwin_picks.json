@@ -1,0 +1,1 @@
+[["MNQ", "rsi_pullback", 5, 1.0, 0.6], ["MNQ", "vwap_fade", 2.0, 2.0, 0.4], ["MNQ", "rsi_pullback", 5, 2.0, 0.6], ["MNQ", "gap_fill", 2.0, 2.0, 0.6], ["MES", "noise_break", 1.0, 3.0, 0.6], ["MGC", "vwap_fade", 3.5, 1.0, 0.6], ["MGC", "streak_fade", 5, 2.0, 0.4], ["MGC", "streak_fade", 3, 3.0, 0.6]]

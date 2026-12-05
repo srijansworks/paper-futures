@@ -1,0 +1,25 @@
+# downloaded market data, calendars and anything built from them
+history/
+history_sessions/
+recent_*.csv
+calendar-*.json
+viewer.html
+# my own run state, records and logs
+ledger.csv
+sessions_ledger.csv
+sessions_done.json
+plan-*.json
+done-*
+seen-*
+reviewed-*
+HALTED
+halt-reset.txt
+dashboard.md
+backtest_long.md.bak
+vault/
+vault.txt
+vault-backup-*/
+discord_webhook.txt
+*.log
+*.plist*
+__pycache__/
