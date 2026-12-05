@@ -234,6 +234,14 @@ def main():
 FORWARD = dt.date(2026, 12, 7)
 
 
+DROP_AFTER = 50
+
+
+def drop_point(rs):
+    """Trade number at which a rule is dropped: first time, from DROP_AFTER trades on, that it is not in profit."""
+    return next((i for i, total in enumerate(itertools.accumulate(rs), 1) if i >= DROP_AFTER and total <= 0), None)
+
+
 def forward(days_by_market=None):
     """Only days from FORWARD on. Recomputed each time from closed bars, so nothing can be edited afterwards.
     shortcut: the free feed keeps about 60 days; store the trades before the forward test is that old."""
@@ -242,10 +250,16 @@ def forward(days_by_market=None):
         return
     with open(path, encoding="utf-8") as f:
         picks = [tuple(r) for r in json.load(f)]
+    gone_path = os.path.join(bot.HERE, "highwin_dropped.json")      # a dropped rule never comes back by itself
+    gone = {}
+    if os.path.exists(gone_path):
+        with open(gone_path, encoding="utf-8") as f:
+            gone = json.load(f)
     data = days_by_market or {m: bot.fetch_days(bot.MARKETS[m][0]) for m in {r[0] for r in picks}}
     out = ["# High win rate rules: new trades only", "", f"PAPER ONLY. Counting from {FORWARD}. No news filter. "
-           "Chosen from a 2026 search, so only this table is evidence.", "",
-           "| market | rule | stop | target | trades | win% | avgR | total R |", "|" + "---|" * 8]
+           "Chosen from a 2026 search, so only this table is evidence.",
+           f"A rule is dropped once it has {DROP_AFTER}+ trades and is not in profit.", "",
+           "| market | rule | stop | target | trades | win% | avgR | total R | status |", "|" + "---|" * 9]
     for market, name, param, stop, target in picks:
         key = register(name, param, stop, target)
         days = {d: [(*b[:5], 1) for b in v] for d, v in data[market].items()}   # same no-volume form as the search
@@ -256,10 +270,17 @@ def forward(days_by_market=None):
             window = {market: {x: days[x] for x in dates[max(0, i - backtest_long.WINDOW):i + 1]}}
             final = i < len(dates) - 1 or days[d][-1][0].time() >= bot.LAST_BAR
             rs += [t["r"] for t in bot.simulate(d, [(market, key)], window, 1e9, final=final)[0]]
+        name_ = label((market, name, param, stop, target))
+        if name_ not in gone and drop_point(rs):
+            gone[name_] = rs[:drop_point(rs)]
+        status = "DROPPED" if name_ in gone else "testing"
+        rs = gone.get(name_, rs)
         n = len(rs)
         out.append(f"| {label((market, name, param, stop, target))} | {n} | "
                    f"{round(100 * sum(r > 0 for r in rs) / n) if n else '-'} | {round(sum(rs) / n, 3) if n else '-'} | "
-                   f"{round(sum(rs), 2)} |")
+                   f"{round(sum(rs), 2)} | {status} |")
+    with open(gone_path, "w", encoding="utf-8") as f:
+        json.dump(gone, f)
     os.makedirs(bot.VAULT, exist_ok=True)
     with open(os.path.join(bot.VAULT, "High win rate forward.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(out) + "\n")
@@ -298,7 +319,18 @@ def test():
     forward({"MNQ": days})
     note = open(os.path.join(bot.VAULT, "High win rate forward.md")).read()
     n = int(note.splitlines()[-1].split("|")[5])
-    assert 0 < n <= 6, note
+    assert 0 < n <= 6 and note.splitlines()[-1].endswith("testing |"), note
+    assert drop_point([-1.0] * 60) == 50 and drop_point([1.0] * 60) is None and drop_point([-1.0] * 49) is None
+    assert drop_point([1.0] * 50 + [-1.0] * 60) == 100
+    global DROP_AFTER
+    DROP_AFTER = 1
+    with open(os.path.join(bot.HERE, "highwin_picks.json"), "w") as f:
+        json.dump([["MNQ", "streak_fade", 3, 2.0, 0.6], ["MNQ", "streak_fade", 3, 3.0, 0.4]], f)
+    with open(os.path.join(bot.HERE, "highwin_dropped.json"), "w") as f:
+        json.dump({label(("MNQ", "streak_fade", 3, 2.0, 0.6)): [-1.0]}, f)
+    forward({"MNQ": days})                              # a dropped rule keeps its record and stays dropped
+    note = open(os.path.join(bot.VAULT, "High win rate forward.md")).read()
+    assert "| 1 | 0 | -1.0 | -1.0 | DROPPED |" in note, note
     print("no look-ahead ok", total)
 
 

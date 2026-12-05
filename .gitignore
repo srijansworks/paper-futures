@@ -8,6 +8,7 @@ viewer.html
 ledger.csv
 sessions_ledger.csv
 sessions_done.json
+highwin_dropped.json
 plan-*.json
 done-*
 seen-*

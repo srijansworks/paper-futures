@@ -12,6 +12,11 @@ Live replay and write-up: https://srijansaha.vercel.app/paper-futures.html
 - Backtests 14 years, three session windows (Asia, London, New York) and a 2026-only search.
 - Builds a bar-by-bar replay page in which the engine only ever sees past candles.
 
+## Where it is going
+The idea is a system that keeps score of its rules, drops the failing ones and learns from its losses.
+Built so far: loss reasons in daily review notes, and automatic dropping of a candidate rule that is not in profit
+after 50+ new paper trades. Not built: changing rules from those reasons, or finding replacements.
+
 ## Results, stated plainly
 - 30 market and rule pairs on 2012-2026: none passed (`backtest_long.md`).
 - 90 combinations by session: none passed.
