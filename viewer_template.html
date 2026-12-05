@@ -54,7 +54,7 @@ input[type=range]{flex:1;min-width:160px;accent-color:var(--up)}
     <input id="scrub" type="range" min="0" aria-label="Candles shown">
     <span id="clock" class="dim"></span>
   </div>
-  <div class="dim">Blue candle (hollow) up, red candle (filled) down. ▲ buy, ▼ short sell, ✕ exit. Dashed: stop and target. Dotted: noise band. Shaded: news block.</div>
+  <div class="dim">Blue candle (hollow) up, red candle (filled) down. ▲ buy, ▼ short sell, ✕ exit. Green box: toward the take-profit (TP). Red box: down to the stop-loss (SL). RR: reward for each 1 risked. Dotted: noise band. Shaded: news block.</div>
   <div id="story" aria-live="polite"></div>
   <div class="grid">
     <canvas id="chart" height="440" aria-label="Candle chart with entries and exits. The event log lists the same trades as text."></canvas>
@@ -149,6 +149,26 @@ function draw() {
     g.stroke(); g.setLineDash([]); g.restore();
   });
 
+  // position boxes (entry to exit), drawn under the candles: green toward profit, red toward the stop
+  const trades = ev.filter(s => s.type === "entry").map(s => {
+    const out = ev.find(o => o.type === "exit" && o.from === s.time && o.rule === s.rule);
+    const i = idx(s.time), end = Math.max(out ? idx(out.time) : k - 1, i);
+    const now = out ? out.price : bars[end][4];
+    // a rule without a fixed target shows only how far price has gone in its favour
+    const goal = s.target || (s.dir * (now - s.price) > 0 ? now : s.price);
+    return {s, out, goal, x1: x(i) - step / 2, x2: x(end) + step / 2};
+  });
+  const zone = (t, price, rgb, dashed) => {
+    const top_ = Math.min(y(t.s.price), y(price)), h = Math.abs(y(price) - y(t.s.price));
+    g.fillStyle = `rgba(${rgb},.22)`; g.fillRect(t.x1, top_, t.x2 - t.x1, h);
+    g.strokeStyle = `rgb(${rgb})`; g.lineWidth = 1; g.setLineDash(dashed ? [4, 3] : []); g.strokeRect(t.x1, top_, t.x2 - t.x1, h); g.setLineDash([]);
+  };
+  trades.forEach(t => {
+    zone(t, t.s.stop, "230,80,80");
+    zone(t, t.goal, "46,184,114", !t.s.target);
+    line(t.x1, y(t.s.price), t.x2, y(t.s.price), "#f2f2ef", [], 1.5);
+  });
+
   seen.forEach((b, i) => {
     const [, o, h, l, c] = b, up = c >= o, color = up ? "#3987e5" : "#e66767", w = Math.max(step - 2, 1);
     line(x(i), y(h), x(i), y(l), color);
@@ -160,14 +180,21 @@ function draw() {
   const label = (text, cx, cy) => { const w = g.measureText(text).width + 8; cx = Math.min(Math.max(cx - w / 2, left), W - right - w); g.fillStyle = "#000"; g.fillRect(cx, cy - 11, w, 15); g.fillStyle = "#f2f2ef"; g.fillText(text, cx + 4, cy); };
   ev.filter(s => s.type === "entry").forEach(s => {
     const i = idx(s.time), out = ev.find(o => o.type === "exit" && o.from === s.time && o.rule === s.rule);
-    const end = out ? idx(out.time) : k - 1;
-    line(x(i), y(s.stop), x(Math.max(end, i)), y(s.stop), "#e66767", [5, 4]);
-    if (s.target) line(x(i), y(s.target), x(Math.max(end, i)), y(s.target), "#3987e5", [5, 4]);
-    if (out) line(x(i), y(s.price), x(end), y(out.price), "#f2f2ef", [], 2);
+    if (out) line(x(i), y(s.price), x(idx(out.time)), y(out.price), "#f2f2ef", [3, 3], 1.5);
     const cx = x(i), cy = y(s.price), d = s.dir;
     g.fillStyle = "#f2f2ef"; g.strokeStyle = "#000"; g.lineWidth = 2; g.beginPath();
     g.moveTo(cx, cy); g.lineTo(cx - 8, cy + 14 * d); g.lineTo(cx + 8, cy + 14 * d); g.closePath(); g.stroke(); g.fill();
     label(`${d > 0 ? "BUY" : "SHORT"} ${s.price} at ${s.time}`, cx, cy + (d > 0 ? 30 : -22));
+  });
+  // risk and reward in words, at the far edge of each box
+  trades.forEach(t => {
+    const {s, out} = t, risk = Math.abs(s.price - s.stop), mid = (t.x1 + t.x2) / 2;
+    // labels sit inside the boxes so they stay clear of the BUY and EXIT tags
+    label(`SL ${s.stop.toFixed(2)}`, mid, y(s.stop) + (s.dir > 0 ? -16 : 24));
+    const rr = s.target ? `TP ${s.target.toFixed(2)}  ·  RR 1:${+(Math.abs(s.target - s.price) / risk).toFixed(1)}` : "no fixed TP";
+    const text = rr + (out ? `  ·  got ${out.r > 0 ? "+" : ""}${out.r.toFixed(2)}R` : "");
+    // without a target the green box can be tiny, so its words go beyond the stop instead
+    label(text, mid, s.target ? y(s.target) + (s.dir > 0 ? 24 : -16) : y(s.stop) + (s.dir > 0 ? 12 : -4));
   });
   ev.filter(s => s.type === "exit").forEach(s => {
     const cx = x(idx(s.time)), cy = y(s.price);
